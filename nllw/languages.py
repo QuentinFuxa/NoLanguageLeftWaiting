@@ -223,6 +223,27 @@ LANGUAGE_CODE_ALIASES = {
     "zh-hant": "zh-TW",
     "zh-hk": "zh-TW",
     "cmn-hant": "zh-TW",
+    # Codes used by speech models (Whisper and others) for languages listed under another code.
+    "no": "nb",
+    "iw": "he",
+    "jw": "jv",
+    "sq": "als",
+    "ps": "pbt",
+    "tl-ph": "tl",
+    "fil": "tl",
+}
+
+# "es" -> "es-ES": languages listed with a region are also reachable by their bare code.
+_PRIMARY_SUBTAG_TO_LANGUAGE_CODE = {}
+for _lang in LANGUAGES:
+    _code = _lang["language_code"]
+    if "-" in _code:
+        _PRIMARY_SUBTAG_TO_LANGUAGE_CODE.setdefault(_code.split("-")[0].lower(), _code)
+del _lang, _code
+_KNOWN_IDENTIFIERS = {
+    key.lower()
+    for lang in LANGUAGES
+    for key in (lang["name"], lang["nllb"], lang["language_code"])
 }
 
 
@@ -231,7 +252,17 @@ def normalize_language_identifier(identifier):
         return None
     normalized = str(identifier).strip()
     alias_key = normalized.replace("_", "-").lower()
-    return LANGUAGE_CODE_ALIASES.get(alias_key, normalized)
+    if alias_key in LANGUAGE_CODE_ALIASES:
+        return LANGUAGE_CODE_ALIASES[alias_key]
+    if normalized.lower() in _KNOWN_IDENTIFIERS:
+        return normalized
+    # A bare code of a language listed with a region ("es"), or an unlisted region ("pt-BR", "en-US").
+    primary = alias_key.split("-")[0]
+    if primary in _PRIMARY_SUBTAG_TO_LANGUAGE_CODE:
+        return _PRIMARY_SUBTAG_TO_LANGUAGE_CODE[primary]
+    if "-" in alias_key and primary in _KNOWN_IDENTIFIERS and len(primary) <= 3:
+        return LANGUAGE_CODE_ALIASES.get(primary, primary)
+    return normalized
 
 
 def get_nllb_code(language_code_code):

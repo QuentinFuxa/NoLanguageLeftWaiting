@@ -60,6 +60,23 @@ validated, buffer = translator.process()
 print(f"{validated} | {buffer}")
 ```
 
+## How text is committed
+
+- The source is translated again each time it grows, and only the part of the translation that two successive passes agree on is returned as stable ([LocalAgreement](https://www.isca-archive.org/interspeech_2020/liu20s_interspeech.pdf)). Stable pieces are whole words, so they can be joined with spaces.
+- A sentence end in the source (`.`, `!`, `?`, `。`, `！`, `？`) commits the whole sentence and starts a new one. A complete sentence is translated however short it is.
+- An unfinished sentence waits for 3 words before its first translation, or 4 characters for scripts written without spaces (Japanese, Chinese, Thai, Khmer, Lao, Burmese, Tibetan).
+- `validate_buffer_and_reset()` (a pause, a speaker change, the end of the stream) returns everything still pending, including words that were waiting for more context.
+
+Language identifiers are accepted as NLLB codes (`spa_Latn`), names (`Spanish`), or language codes with or without a region (`es`, `es-ES`, `pt-BR`).
+
+## Tests
+
+```bash
+pip install -e ".[test]"
+pytest tests                                         # real tokenizer, scripted model
+NLLW_RUN_MODEL_TESTS=1 pytest tests/test_real_model.py   # downloads NLLB (about 2.5 GB)
+```
+
 ## Work In Progress : Partial Speculative Decoding
 
 Local Agreement already locks a stable prefix for the committed translation, so we cannot directly adopt [Self-Speculative Biased Decoding for Faster Live Translation](https://arxiv.org/html/2509.21740v1). Our ongoing prototype instead borrows the speculative idea only for the *new* tokens that need to be validated by the larger model.

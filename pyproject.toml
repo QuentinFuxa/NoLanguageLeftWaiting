@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "nllw"
-version = "0.1.6"
+version = "0.1.7"
 description = "Simultaneous Machine Translation (SimulMT) with NLLB model optimization"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -49,6 +49,10 @@ demo = [
     "textual>=0.40.0",
     "bertviz>=1.4.1",
     "transformers>4.57"
+]
+test = [
+    "pytest",
+    "sentencepiece",
 ]
 
 [project.urls]
