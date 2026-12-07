@@ -1,6 +1,10 @@
-import torch
+import inspect
+import logging
+import os
 import time
+
 import huggingface_hub
+import torch
 from dataclasses import dataclass, field
 from transformers import AutoModelForSeq2SeqLM
 try:
@@ -19,11 +23,41 @@ except ImportError:
     CTRANSLATE2_AVAILABLE = False
     ctranslate2 = None
 
-"""
-nllb-200-distilled: pytorch_model.bin : 2.46 GB
-"""
+logger = logging.getLogger(__name__)
 
 PUNCTUATION_MARKS = {'.', '!', '?', '。', '！', '？'}
+# '.', '!' and '?' end a sentence only before whitespace or at the end of the text ("3.5" is one word).
+_ASCII_SENTENCE_END = {'.', '!', '?'}
+_EDGE_PUNCTUATION = ''.join(PUNCTUATION_MARKS) + ',;:、，；：…'
+# Scripts written without spaces between words: source length is counted in characters.
+SPACELESS_SCRIPTS = {'Jpan', 'Hans', 'Hant', 'Thai', 'Khmr', 'Laoo', 'Mymr', 'Tibt'}
+MIN_SOURCE_WORDS = 3
+MIN_SOURCE_CHARS_SPACELESS = 4
+# Source text that never reaches a sentence end is committed as a whole past this size.
+MAX_SOURCE_TOKENS = 160
+_WORD_START = '\u2581'
+_CLOSING_PUNCTUATION = set('.,;:!?)]}»…%') | {'、', '。', '，', '；', '：', '！', '？'}
+_DETACHED_PUNCTUATION = ((' .', '.'), (' ,', ','), (' ?', '?'), (' !', '!'), (" n't", "n't"), (" 'm", "'m"), (" 's", "'s"), (" 've", "'ve"), (" 're", "'re"))
+
+
+def is_spaceless(nllb_code: Optional[str]) -> bool:
+    return bool(nllb_code) and nllb_code[-4:] in SPACELESS_SCRIPTS
+
+
+def _sentence_end_token_ids(tokenizer) -> frozenset:
+    """Ids of every token that is sentence-final punctuation, e.g. both '.' tokens of NLLB."""
+    cached = getattr(tokenizer, "_nllw_sentence_end_token_ids", None)
+    if cached is None:
+        cached = frozenset(
+            token_id
+            for token, token_id in tokenizer.get_vocab().items()
+            if token.replace(_WORD_START, ' ').strip().strip("'\"").strip() in PUNCTUATION_MARKS
+        )
+        try:
+            tokenizer._nllw_sentence_end_token_ids = cached
+        except AttributeError:
+            pass
+    return cached
 
 
 @dataclass
@@ -41,7 +75,7 @@ class TranslationModel:
             self.tokenizer[input_lang] = NllbTokenizer.from_pretrained(
                 model_name,
                 src_lang=input_lang,
-                clean_up_tokenization_spaces=True
+                clean_up_tokenization_spaces=False
             )
         return self.tokenizer[input_lang]
 
@@ -62,11 +96,11 @@ def load_model(src_langs, nllb_backend: str = 'transformers', nllb_size: str = '
             raise ImportError("ctranslate2 is not installed. Install it with: pip install ctranslate2")
         model_basename = f"nllb-200-distilled-{nllb_size}-ctranslate2"
         repo_id = f"entai2965/{model_basename}"
-        local_dir = huggingface_hub.snapshot_download(
-            repo_id,
-            local_dir=model_basename,
-            local_dir_use_symlinks=False
-        )
+        if os.path.isfile(os.path.join(model_basename, "model.bin")):
+            # Earlier versions downloaded into the working directory; reuse that copy.
+            local_dir = model_basename
+        else:
+            local_dir = huggingface_hub.snapshot_download(repo_id)
         translator = ctranslate2.Translator(local_dir, device=device)
     elif nllb_backend == 'transformers':
         translator = AutoModelForSeq2SeqLM.from_pretrained(model_name).to(device)
@@ -79,7 +113,7 @@ def load_model(src_langs, nllb_backend: str = 'transformers', nllb_size: str = '
             tokenizer[src_lang] = NllbTokenizer.from_pretrained(
                 model_name,
                 src_lang=src_lang,
-                clean_up_tokenization_spaces=True
+                clean_up_tokenization_spaces=False
             )
 
     return TranslationModel(
@@ -161,23 +195,18 @@ class TranslationBackend:
         self.target_lang_token = target_token
         self.target_prefix_tokens = [self.target_lang_token]
 
-        self.sentence_end_token_ids = set()
-
-        # find all tokens that decode to sentence-ending punctuation, ex: token 81 and 248075 both represent '.')
-        for token_id in range(min(300000, self.tokenizer.vocab_size)):
-            try:
-                decoded = self.tokenizer.decode([token_id])
-                cleaned = decoded.strip().strip("'\"").strip()
-                if cleaned in PUNCTUATION_MARKS:
-                    self.sentence_end_token_ids.add(token_id)
-            except:
-                pass
+        self.sentence_end_token_ids = _sentence_end_token_ids(self.tokenizer)
+        self._spaceless_source = is_spaceless(self.source_lang)
+        self._spaceless_target = is_spaceless(self.target_lang)
+        self._special_token_ids = set(self.tokenizer.all_special_ids)
+        self._decoder_cache_kwarg = None
+        # True while the input buffer holds text too short to have been translated.
+        self.has_untranslated_input = False
 
         self.input_buffer = []
         self.previous_tokens = []
         self.stable_prefix_segments = []
         self.stable_prefix_tokens = torch.tensor([], dtype=torch.int64, device=self.device)
-        self.n_remaining_input_punctuation = 0
 
     def _trim(self) -> bool:
         x = 5
@@ -203,7 +232,7 @@ class TranslationBackend:
         )
         if self.verbose:
             decoding_time = time.time() - start_time
-            print(f"Encoding time: {encoding_time:.4f}s | Decoding time: {decoding_time:.4f}s")
+            logger.info("Encoding time: %.4fs | Decoding time: %.4fs", encoding_time, decoding_time)
         
         result = self.tokenizer.decode(output[0], skip_special_tokens=True)
         return output, result
@@ -227,50 +256,86 @@ class TranslationBackend:
     def has_sentence_end_token(self, tokens):
         last_sentence_end = -1
         for i in range(len(tokens)):
-            token = tokens[i]
-            if type(token) is not int: #for transformers
-                token = token.item()
-            if token in self.sentence_end_token_ids:
+            if int(tokens[i]) in self.sentence_end_token_ids:
                 last_sentence_end = i
         return last_sentence_end
 
-    def compute_common_prefix_tokens(self):
+    def _stable_length(self, new_tokens) -> int:
+        """How many of the newly produced tokens agree with the previous pass and can be committed."""
+        ids = [int(token) for token in new_tokens]
         common_length = 0
-        for i in range(min(len(self.previous_tokens), len(self.new_produced_tokens))):
-            if self.previous_tokens[i] != self.new_produced_tokens[i]:
-                common_length = i
+        for previous, current in zip(self.previous_tokens, ids):
+            if int(previous) != current:
                 break
-        else:
-            common_length = min(len(self.previous_tokens), len(self.new_produced_tokens))
+            common_length += 1
 
-        last_sentence_end = self.has_sentence_end_token(self.new_produced_tokens[:common_length])
+        pieces = self.tokenizer.convert_ids_to_tokens(ids)
 
-        if last_sentence_end >= 0:
-            if self.n_remaining_input_punctuation > 0:
-                print(f"\033[33mEOS detected. Remaining punctuation: {self.n_remaining_input_punctuation}\033[0m")
-                self.n_remaining_input_punctuation -= 1
-            else:
-                print("\033[31mPrefix cut\033[0m")
-                return self.new_produced_tokens[:last_sentence_end], self.new_produced_tokens[last_sentence_end:]
-        return self.new_produced_tokens[:common_length], self.new_produced_tokens[common_length:]
+        def starts_word(index: int) -> bool:
+            if index >= len(pieces) or ids[index] in self._special_token_ids:
+                return True
+            piece = pieces[index]
+            # "▁," and "▁." belong to the word before them.
+            return piece.startswith(_WORD_START) and len(piece) > 1 and piece[1] not in _CLOSING_PUNCTUATION
+
+        # The end-of-sequence token only closes a finished sentence (see the early cut).
+        while common_length > 0 and ids[common_length - 1] in self._special_token_ids:
+            common_length -= 1
+
+        # NLLB closes an unfinished source with a period. A sentence end is only committed
+        # with its source sentence, never from a partial one.
+        for index in range(common_length - 1, -1, -1):
+            if ids[index] in self.sentence_end_token_ids and (self._spaceless_target or starts_word(index + 1)):
+                common_length = index
+                break
+
+        # Commit whole words: each stable piece is decoded on its own and joined by the caller.
+        if not self._spaceless_target:
+            while common_length > 0 and not starts_word(common_length):
+                common_length -= 1
+        return common_length
+
+    def _decode(self, tokens, source_text: str = '') -> str:
+        text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        # NLLB sometimes emits punctuation as its own word ("▁."). transformers 4 removed that
+        # space on decode; transformers 5 no longer does for this tokenizer.
+        for spaced, joined in _DETACHED_PUNCTUATION:
+            text = text.replace(spaced, joined)
+        return text
+
+    def _decode_sentence_start(self, tokens, source_text: str) -> str:
+        text = self._decode(tokens)
+        # NLLB opens short sentences with a subtitle-style dialogue dash the source does not have.
+        if (text == '-' or text.startswith('- ')) and not source_text.lstrip().startswith(('-', '\u2013', '\u2014')):
+            text = text[2:]
+        return text
+
+    def compute_common_prefix_tokens(self):
+        stable_length = self._stable_length(self.new_produced_tokens)
+        return self.new_produced_tokens[:stable_length], self.new_produced_tokens[stable_length:]
+
+    @staticmethod
+    def _last_sentence_end(text: str) -> int:
+        last = -1
+        for i, char in enumerate(text):
+            if char not in PUNCTUATION_MARKS:
+                continue
+            if char in _ASCII_SENTENCE_END and i + 1 < len(text) and not text[i + 1].isspace():
+                continue
+            last = i
+        return last
 
     def handle_input_sentences(self, buffer_text):
         early_cut = False
-        last_punct_pos = -1
-
-        for i, char in enumerate(buffer_text):
-            if char in PUNCTUATION_MARKS:
-                last_punct_pos = i
+        last_punct_pos = self._last_sentence_end(buffer_text)
 
         if last_punct_pos >= 0:
             text_to_process = buffer_text[:last_punct_pos + 1]
             remaining_text = buffer_text[last_punct_pos + 1:]
             char_count = 0
-            split_index = len(self.input_buffer)
             for idx, timed_text in enumerate(self.input_buffer):
                 char_count += len(timed_text.text)
                 if char_count > last_punct_pos:
-                    split_index = idx
                     if char_count - len(timed_text.text) <= last_punct_pos:
                         chars_before = last_punct_pos + 1 - (char_count - len(timed_text.text))
                         after_text = timed_text.text[chars_before:]
@@ -282,7 +347,7 @@ class TranslationBackend:
 
             buffer_text = text_to_process
             early_cut = True
-            print(f'\033[33mEarly cut. Processing: "{text_to_process}" | Remaining: "{remaining_text}"\033[0m')
+            logger.debug('Early cut. Processing: "%s" | Remaining: "%s"', text_to_process, remaining_text)
 
         return buffer_text, early_cut
 
@@ -304,27 +369,65 @@ class TranslationBackend:
                     encoder_outputs=encoder_outputs,
                     attention_mask=tokenized_inputs['attention_mask'],
                 )
-        if self.verbose:
-            decoding_time = time.time() - start_time
-            print(f"Encoding time: {encoding_time:.4f}s | Decoding time: {decoding_time:.4f}s")
+        logger.debug("Encoding time: %.4fs | Decoding time: %.4fs", encoding_time, time.time() - start_time)
         return translation_tokens[0]
-    
-    def translate(self, text: Optional[str | TimedText] = None) -> str:
-        if type(text) == str:
+
+    def _source_size(self, text: str) -> int:
+        """Length of the source text: characters for scripts without spaces, words otherwise."""
+        content = text.strip().strip(_EDGE_PUNCTUATION).strip()
+        return len(content) if self._spaceless_source else len(content.split())
+
+    def translate(self, text: Optional[Union[str, TimedText]] = None) -> Tuple[str, str]:
+        """Add ``text`` to the source and return ``(newly stable translation, unstable translation)``."""
+        if isinstance(text, str):
             self.input_buffer.append(TimedText(text))
-        elif type(text) == TimedText:
+        elif isinstance(text, TimedText):
             self.input_buffer.append(text)
-        
-        # self._trim()
+
+        stable_translation, buffer, early_cut = self._translate_once()
+        if early_cut and self.input_buffer:
+            # Text after the sentence end starts the next sentence: draft it now rather than
+            # when the next chunk arrives, which a pause may never deliver.
+            next_stable, buffer, _ = self._translate_once()
+            stable_translation = self._join(stable_translation, next_stable)
+        return stable_translation, buffer
+
+    def flush(self) -> str:
+        """Translate source text still waiting for the streaming minimum, e.g. before a reset."""
+        if not self.has_untranslated_input:
+            return ""
+        stable_translation, buffer, _ = self._translate_once(force=True)
+        return self._join(stable_translation, buffer)
+
+    def _join(self, *pieces: str) -> str:
+        return ('' if self._spaceless_target else ' ').join(piece for piece in pieces if piece)
+
+    def _reset_sentence_state(self) -> None:
+        self.stable_prefix_segments = []
+        self.stable_prefix_tokens = torch.tensor([], dtype=torch.int64, device=self.device)
+        self.previous_tokens = []
+
+    def _translate_once(self, force: bool = False) -> Tuple[str, str, bool]:
         buffer_text = ''.join([token.text for token in self.input_buffer])
         buffer_text, early_cut = self.handle_input_sentences(buffer_text)
-        word_count = len(buffer_text.strip().split())
-        if word_count < 3:
-            return "", ""
+
+        size = self._source_size(buffer_text)
+        if early_cut or force:
+            minimum = 1  # a complete sentence is translated however short ("Yes.")
+        else:
+            minimum = MIN_SOURCE_CHARS_SPACELESS if self._spaceless_source else MIN_SOURCE_WORDS
+        if size < minimum:
+            # Punctuation alone is never sent to the model: NLLB turns a lone "。" into words.
+            self.has_untranslated_input = size > 0
+            return "", "", early_cut
+        self.has_untranslated_input = False
 
         tokenized_inputs = self.tokenizer(buffer_text, return_tensors="pt")
         input_ids = tokenized_inputs['input_ids'][0]
-        self.n_remaining_input_punctuation += (self.has_sentence_end_token(input_ids) != -1)
+        if not early_cut and len(input_ids) > MAX_SOURCE_TOKENS:
+            logger.debug("No sentence end within %d source tokens: committing the text so far", len(input_ids))
+            self.input_buffer = []
+            early_cut = True
 
         if self.using_ctranslate2:
             self.stable_prefix_tokens = [x for seg in self.stable_prefix_segments for x in seg]
@@ -336,36 +439,35 @@ class TranslationBackend:
         else:
             translation_tokens = self._hf_transformers_translate(tokenized_inputs)
 
+        # Nothing committed yet for this sentence: its first words are the sentence start.
+        decode_first = self._decode if len(self.stable_prefix_tokens) else self._decode_sentence_start
         self.new_produced_tokens = translation_tokens[len(self.stable_prefix_tokens):]
-        if self.verbose:
-            prefix_used_tokens = translation_tokens[:len(self.stable_prefix_tokens)]
-            prefix_used = self.tokenizer.decode(
-                prefix_used_tokens,
-                skip_special_tokens=True
-            )
         if early_cut:
-            print('\033[33mResetting stable prefix state after early cut\033[0m')
-            new_stable_tokens = self.new_produced_tokens
-            self.stable_prefix_segments = []
-            self.stable_prefix_tokens = torch.tensor([], dtype=torch.int64, device=self.device)
-            self.previous_tokens = []
-            self.n_remaining_input_punctuation = 0
+            stable_translation = decode_first(self.new_produced_tokens, buffer_text)
+            self._reset_sentence_state()
             buffer = ''
         else:
             new_stable_tokens, new_buffer = self.compute_common_prefix_tokens()
             self.stable_prefix_segments.append(new_stable_tokens)
             self.previous_tokens = new_buffer
-            buffer = self.tokenizer.decode(
-                    new_buffer,
-                    skip_special_tokens=True
-            )
-        stable_translation = self.tokenizer.decode(
-            new_stable_tokens,
-            skip_special_tokens=True
+            stable_translation = decode_first(new_stable_tokens, buffer_text)
+            buffer = (self._decode if len(new_stable_tokens) else decode_first)(new_buffer, buffer_text)
+        logger.debug("stable=%r buffer=%r", stable_translation, buffer)
+        return stable_translation, buffer, early_cut
+
+    def _decode_step(self, input_ids, encoder_hidden_states, cache):
+        decoder = self.model.model.decoder
+        if self._decoder_cache_kwarg is None:
+            # transformers 5 renamed the decoder's ``past_key_values`` argument to ``cache``.
+            parameters = inspect.signature(decoder.forward).parameters
+            self._decoder_cache_kwarg = "cache" if "cache" in parameters else "past_key_values"
+        return decoder(
+            input_ids=input_ids,
+            encoder_hidden_states=encoder_hidden_states,
+            use_cache=True,
+            return_dict=True,
+            **{self._decoder_cache_kwarg: cache},
         )
-        if self.verbose:
-            print(f' \033[36m{prefix_used}\033[0m\033[32m{stable_translation}\033[0m \033[35m{buffer}\033[0m')
-        return stable_translation, buffer
 
     def _continue_generation_with_cache(
         self,
@@ -383,13 +485,7 @@ class TranslationBackend:
                 DynamicCache()
             )
 
-            decoder_out = self.model.model.decoder(
-                input_ids=stable_prefix_tokens.unsqueeze(0),
-                encoder_hidden_states=encoder_hidden_states,
-                past_key_values=past_key_values,
-                use_cache=True,
-                return_dict=True,
-            )
+            decoder_out = self._decode_step(stable_prefix_tokens.unsqueeze(0), encoder_hidden_states, past_key_values)
             past_key_values = decoder_out.past_key_values
             prefix_logits = self.model.lm_head(decoder_out.last_hidden_state)
             next_token_id = torch.argmax(prefix_logits[:, -1, :], dim=-1).unsqueeze(-1)
@@ -402,13 +498,7 @@ class TranslationBackend:
 
                 generated_tokens = torch.cat([generated_tokens, next_token_id], dim=-1)
 
-                decoder_out = self.model.model.decoder(
-                    input_ids=next_token_id,
-                    encoder_hidden_states=encoder_hidden_states,
-                    past_key_values=past_key_values,
-                    use_cache=True,
-                    return_dict=True,
-                )
+                decoder_out = self._decode_step(next_token_id, encoder_hidden_states, past_key_values)
                 past_key_values = decoder_out.past_key_values
                 logits = self.model.lm_head(decoder_out.last_hidden_state)
                 next_token_id = torch.argmax(logits[:, -1, :], dim=-1).unsqueeze(-1)
